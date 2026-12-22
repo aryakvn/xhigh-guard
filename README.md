@@ -1,0 +1,187 @@
+# XHigh Guard
+
+A local usage tracker and effort guard for [Claude Code](https://docs.anthropic.com/en/docs/claude-code). Monitor token consumption, track usage across projects, and prevent `xhigh` (and optionally `max`) effort from consuming more of your allowance than intended.
+
+XHigh Guard integrates with Claude Code hooks and its status line to provide usage tracking, configurable limits, and an interactive analytics dashboard.
+
+## Features
+
+- **Effort Guard** — Automatically restrict `xhigh` and optionally `max` effort based on configurable limits.
+- **Per-project Tracking** — Track usage, execution time, and token consumption across projects.
+- **Token Analytics** — Record input, output, cache-read, and cache-creation tokens.
+- **Allowance Monitoring** — Monitor Claude's five-hour usage window and account utilization when available.
+- **Interactive Dashboard** — Explore usage statistics, token distribution, model consumption, and project breakdowns.
+- **Configurable Limits** — Set per-turn, five-hour time, token, and account-usage thresholds.
+- **Kill Switch** — Temporarily disable new requests through the dashboard.
+- **Local Storage** — Keep usage history in a local SQLite database.
+- **CSV Export** — Export usage and quota history for external analysis.
+
+## Requirements
+
+- Python 3.9+
+- Claude Code
+- SQLite3 (included with standard Python installations)
+
+Dashboard dependencies:
+
+- [Textual](https://github.com/Textualize/textual)
+- [Rich](https://github.com/Textualize/rich)
+
+## Installation
+
+Clone the repository:
+
+```bash
+git clone https://github.com/aryakvn/xhigh-guard.git
+cd xhigh-guard
+```
+
+Install the dashboard dependencies:
+
+```bash
+pip install textual rich
+```
+
+Install XHigh Guard into your Claude Code configuration:
+
+```bash
+python xhigh_guard.py install
+```
+
+Restart Claude Code to activate the hooks.
+
+The installer automatically:
+
+- Registers the required Claude Code hooks.
+- Configures the status line.
+- Creates a dedicated configuration directory.
+- Initializes the local SQLite database.
+- Backs up the existing Claude Code settings before modifying them.
+
+## Usage
+
+### Commands
+
+Run the following commands from the repository directory:
+
+| Command | Description |
+|---|---|
+| `install` | Install Claude Code hooks and status line |
+| `uninstall` | Remove XHigh Guard integration |
+| `report` | Display usage statistics in the terminal |
+| `export` | Export usage history as CSV |
+| `quota` | Export quota observations as CSV |
+
+Examples:
+
+```bash
+# Install
+python xhigh_guard.py install
+
+# Display usage report
+python xhigh_guard.py report
+
+# Export usage history
+python xhigh_guard.py export > usage.csv
+
+# Export quota history
+python xhigh_guard.py quota > quota.csv
+
+# Uninstall
+python xhigh_guard.py uninstall
+```
+
+### Interactive Dashboard
+
+Launch the analytics dashboard:
+
+```bash
+python dashboard.py
+```
+
+The dashboard provides an overview of token consumption, including:
+
+- Total token usage
+- Cached and uncached input
+- Output tokens
+- Token distribution by model
+- Top projects by consumption
+- Usage trends over time
+- Request size distribution
+- Model and effort breakdowns
+
+#### Keyboard Shortcuts
+
+| Key | Action |
+|---|---|
+| `R` | Refresh dashboard |
+| `Q` | Quit |
+| `K` | Toggle kill switch |
+| `X` | End all Claude sessions (press twice to confirm) |
+| `P` / `Shift+P` | Change reporting period |
+| `+` / `-` | Adjust chart buckets |
+
+## Configuration
+
+XHigh Guard stores its configuration in:
+
+```text
+~/.claude/xhigh-guard/config.json
+```
+
+Example:
+
+```json
+{
+  "max_turn_minutes": 10,
+  "minutes_per_5h": 30,
+  "tokens_per_5h": null,
+  "stop_at_account_percent": null,
+  "count_max": true,
+  "kill_switch": true
+}
+```
+
+### Configuration Options
+
+| Option | Description |
+|---|---|
+| `max_turn_minutes` | Maximum duration allowed for a single high-effort turn |
+| `minutes_per_5h` | Maximum cumulative high-effort time within a five-hour window |
+| `tokens_per_5h` | Maximum token consumption within a five-hour window |
+| `stop_at_account_percent` | Stop high-effort requests when account usage reaches the specified percentage |
+| `count_max` | Include `max` effort in usage tracking and restrictions |
+| `kill_switch` | Disable new requests while enabled |
+
+Set a limit to `null` to disable that particular threshold.
+
+## Data Storage
+
+All usage data is stored locally:
+
+```text
+~/.claude/
+└── xhigh-guard/
+    ├── config.json
+    ├── usage.sqlite3
+    ├── xhigh_guard.py
+    └── settings-*.bak
+```
+
+The SQLite database contains session information, individual turns, model usage, token statistics, and quota observations.
+
+No external database or dedicated server is required.
+
+## Uninstallation
+
+To remove XHigh Guard from Claude Code:
+
+```bash
+python xhigh_guard.py uninstall
+```
+
+This removes its registered hooks and restores the previous status-line configuration when applicable. Usage history and configuration files are retained.
+
+## License
+
+See [LICENSE](LICENSE) for licensing information.
