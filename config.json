@@ -1,0 +1,8 @@
+{
+  "max_turn_minutes": 10,
+  "minutes_per_5h": 30,
+  "tokens_per_5h": null,
+  "stop_at_account_percent": null,
+  "count_max": true,
+  "kill_switch": true
+}
