@@ -4,6 +4,10 @@ A local usage tracker and effort guard for [Claude Code](https://docs.anthropic.
 
 XHigh Guard integrates with Claude Code hooks and its status line to provide usage tracking, configurable limits, and an interactive analytics dashboard.
 
+![Token analytics dashboard (mock data)](docs/dashboard.svg)
+
+*Dashboard screenshot with mock data.*
+
 ## Features
 
 - **Effort Guard** — Automatically restrict `xhigh` and optionally `max` effort based on configurable limits.
