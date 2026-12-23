@@ -54,6 +54,9 @@ CREATE TABLE IF NOT EXISTS quota(
  ts REAL, sid TEXT, project TEXT, used_percent REAL, reset REAL);
 CREATE INDEX IF NOT EXISTS by_reset ON quota(reset,ts);
 CREATE INDEX IF NOT EXISTS by_observation ON quota(ts);
+CREATE TABLE IF NOT EXISTS quota7d(
+ ts REAL, sid TEXT, project TEXT, used_percent REAL, reset REAL);
+CREATE INDEX IF NOT EXISTS by_reset7d ON quota7d(reset,ts);
 CREATE VIEW IF NOT EXISTS usage AS
  SELECT t.id, t.project, t.sid AS session_id, t.agent AS agent_id, t.prompt AS prompt_id,
  t.effort, datetime(t.start,'unixepoch') AS start_utc, datetime(t.finish,'unixepoch') AS end_utc,
@@ -244,13 +247,14 @@ def scan(db, path, sid, agent, now, baseline=False):
             db.execute("INSERT OR REPLACE INTO positions VALUES(?,?,?)", (path, inode, f.tell()))
 
 def observe(db, data, sid, project, now):
-    five = (data.get("rate_limits") or {}).get("five_hour") or {}
-    pct, reset = five.get("used_percentage"), five.get("resets_at")
-    if (type(pct) in (int, float) and 0 <= pct <= 100 and
-            type(reset) in (int, float) and now < reset <= now + PERIOD + 60):
-        last = db.execute("SELECT max(used_percent) FROM quota WHERE reset=?", (reset,)).fetchone()[0]
-        if last is None or pct > last:
-            db.execute("INSERT INTO quota VALUES(?,?,?,?,?)", (now, sid, project, pct, reset))
+    for key, table, period in (("five_hour", "quota", PERIOD), ("seven_day", "quota7d", 7 * 86400)):
+        window = (data.get("rate_limits") or {}).get(key) or {}
+        pct, reset = window.get("used_percentage"), window.get("resets_at")
+        if (type(pct) in (int, float) and 0 <= pct <= 100 and
+                type(reset) in (int, float) and now < reset <= now + period + 60):
+            last = db.execute(f"SELECT max(used_percent) FROM {table} WHERE reset=?", (reset,)).fetchone()[0]
+            if last is None or pct > last:
+                db.execute(f"INSERT INTO {table} VALUES(?,?,?,?,?)", (now, sid, project, pct, reset))
 
 def budget(db, c, now):
     sample = db.execute("SELECT * FROM quota WHERE reset>? ORDER BY ts DESC LIMIT 1", (now,)).fetchone()
