@@ -22,7 +22,8 @@ DB = HOME / "usage.sqlite3"
 SETTINGS = ROOT / "settings.json"
 PREVIOUS = HOME / "status-before.json"
 DEFAULT = dict(max_turn_minutes=10, minutes_per_5h=30, tokens_per_5h=None,
-               stop_at_account_percent=None, count_max=True, kill_switch=False)
+               stop_at_account_percent=None, count_max=True, kill_switch=False,
+               daily_quota=False, daily_quota_percent=None)
 EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolBatch",
           "Stop", "StopFailure", "SubagentStart", "SubagentStop", "SessionEnd")
 GATES = ("UserPromptSubmit", "PreToolUse", "PostToolBatch")
@@ -94,11 +95,11 @@ def config():
         raise ValueError(f"Unknown settings in {CONFIG}. Valid keys are {', '.join(DEFAULT)}")
     c = {**DEFAULT, **raw}
     for k, v in c.items():
-        if k in ("count_max", "kill_switch"):
+        if k in ("count_max", "kill_switch", "daily_quota"):
             if type(v) is not bool:
                 raise ValueError(f"{k} must be true or false")
         elif v is not None and (type(v) not in (int, float) or not math.isfinite(v)
-                                or v < 0 or (k == "stop_at_account_percent" and v > 100)):
+                                or v < 0 or (k in ("stop_at_account_percent", "daily_quota_percent") and v > 100)):
             raise ValueError(f"Invalid value for {k} in {CONFIG}")
     return c
 
@@ -270,7 +271,31 @@ def budget(db, c, now):
                           cache_creation_input_tokens),0) FROM requests r JOIN turns t ON r.turn_id=t.id
                           WHERE r.ts>=? AND t.effort IN (?,?)""", (since, *levels)).fetchone()[0]
     return dict(seconds=secs, tokens=tokens, percent=sample["used_percent"] if sample else None,
-                reset=sample["reset"] if sample else None, since=since)
+                reset=sample["reset"] if sample else None, since=since, daily=daily(db, c, now))
+
+def daily(db, c, now):
+    """7d %-points used since local midnight and today's quota, or None when off or unobserved."""
+    if not c["daily_quota"] and c["daily_quota_percent"] is None:
+        return None
+    cur = db.execute("SELECT used_percent,reset FROM quota7d WHERE reset>? ORDER BY ts DESC LIMIT 1", (now,)).fetchone()
+    if not cur:
+        return None
+    pct, reset = cur[0], cur[1]
+    midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    # Usage at midnight: last reading before it, 0 if the window began today, else the first reading today.
+    base = db.execute("SELECT used_percent FROM quota7d WHERE reset=? AND ts<? ORDER BY ts DESC LIMIT 1",
+                      (reset, midnight)).fetchone()
+    if base:
+        base = base[0]
+    elif reset - 7 * 86400 >= midnight:
+        base = 0
+    else:
+        base = db.execute("SELECT min(used_percent) FROM quota7d WHERE reset=?", (reset,)).fetchone()[0]
+    quota = c["daily_quota_percent"]
+    if quota is None:
+        # Spread what was left at midnight evenly per 24h until the reset.
+        quota = (100 - base) * min(1, 86400 / (reset - midnight))
+    return dict(used=pct - base, quota=quota)
 
 def limit_reason(c, b, level, elapsed):
     if level != "xhigh" and not (level == "max" and c["count_max"]):
@@ -283,6 +308,9 @@ def limit_reason(c, b, level, elapsed):
         cap = c[k]
         if amount is not None and cap is not None and amount >= cap:
             return f"{level} stopped at the {label} limit ({cap:g} {unit}). Use /effort high and retry."
+    d = b["daily"]
+    if d and d["used"] >= d["quota"]:
+        return f"{level} stopped at today's quota ({d['quota']:.3g}% of 7d). Use /effort high and retry."
     return None
 
 def model_of(data):
@@ -421,6 +449,8 @@ def describe(c, b):
         text += f" | account {b['percent']:g}% | resets {reset}"
     else:
         text += " | 5h local"
+    if b["daily"]:
+        text += f" | today {b['daily']['used']:.3g}/{b['daily']['quota']:.3g}%"
     return text
 
 def report(db, c, now):

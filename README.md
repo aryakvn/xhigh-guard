@@ -124,6 +124,9 @@ The dashboard provides an overview of token consumption, including:
 | `X` | End all Claude sessions (press twice to confirm) |
 | `P` / `Shift+P` | Change reporting period |
 | `+` / `-` | Adjust chart buckets |
+| `D` | Toggle even daily quota |
+| `]` / `[` | Raise / lower a manual daily quota by 1% |
+| `Shift+D` | Clear the manual daily quota |
 
 ## Configuration
 
@@ -142,7 +145,9 @@ Example:
   "tokens_per_5h": null,
   "stop_at_account_percent": null,
   "count_max": true,
-  "kill_switch": true
+  "kill_switch": true,
+  "daily_quota": false,
+  "daily_quota_percent": null
 }
 ```
 
@@ -156,6 +161,8 @@ Example:
 | `stop_at_account_percent` | Stop high-effort requests when account usage reaches the specified percentage |
 | `count_max` | Include `max` effort in usage tracking and restrictions |
 | `kill_switch` | Disable new requests while enabled |
+| `daily_quota` | Spread the remaining 7d limit evenly per day until reset (e.g. 90% left, 3 days → 30% today) and stop high-effort requests once today's share is used |
+| `daily_quota_percent` | Manual daily quota in 7d %-points; overrides the even split when set |
 
 Set a limit to `null` to disable that particular threshold.
 

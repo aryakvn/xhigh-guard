@@ -12,7 +12,7 @@ from textual.app import App
 from textual.containers import Grid, Horizontal, VerticalScroll
 from textual.widgets import Footer, Header, Static
 
-from xhigh_guard import PERIOD, read_json, save_json
+from xhigh_guard import DEFAULT, PERIOD, daily, read_json, save_json
 
 DB = Path(__file__).with_name("usage.sqlite3")
 CONFIG = Path(__file__).with_name("config.json")
@@ -150,6 +150,8 @@ def limit_bars(rows, width, scale=None):
 class Dashboard(App):
     TITLE = "Claude token analytics"
     BINDINGS = [("r", "refresh", "Refresh"), ("q", "quit", "Quit"), ("k", "kill", "Kill switch"), ("x", "end_sessions", "End all sessions"),
+                ("d", "daily_even", "Even daily quota"), ("right_square_bracket", "daily_override(1)", "Quota +"),
+                ("left_square_bracket", "daily_override(-1)", "Quota -"), ("D", "daily_override(0)", "Clear override"),
                 ("p", "period(1)", "Period +"), ("P", "period(-1)", "Period -"),
                 ("plus,equals_sign", "buckets(1)", "Buckets +"), ("minus", "buckets(-1)", "Buckets -")]
     period, nbuckets = 5, 16  # index into PERIODS (default: all), histogram bucket count
@@ -197,7 +199,22 @@ class Dashboard(App):
         save_json(CONFIG, c)
         self.action_refresh()
 
+    def action_daily_even(self):
+        c = read_json(CONFIG, {})
+        c["daily_quota"] = not c.get("daily_quota", False)
+        save_json(CONFIG, c)
+        self.action_refresh()
+
+    def action_daily_override(self, d):
+        # Steps from the quota currently in force, so the first press nudges the even split.
+        c = read_json(CONFIG, {})
+        cur = self.today["quota"] if self.today else 0
+        c["daily_quota_percent"] = None if d == 0 else max(0, min(100, round(cur) + d))
+        save_json(CONFIG, c)
+        self.action_refresh()
+
     armed = False
+    today = None
 
     def action_end_sessions(self):
         # -x matches the process name exactly; -f would also match this dashboard's own path under .claude/.
@@ -222,13 +239,23 @@ class Dashboard(App):
         global since
         label, secs = PERIODS[self.period]
         since = time.time() - secs if secs else 0.0
-        kill = "ON" if (read_json(CONFIG, {}) or {}).get("kill_switch") else "off"
+        cfg = {**DEFAULT, **(read_json(CONFIG, {}) or {})}
+        kill = "ON" if cfg["kill_switch"] else "off"
         # quota7d only exists once the updated guard has run
         limits = [(n, t) for n, t in (("5h", "quota"), ("7d", "quota7d")) if q("SELECT 1 FROM sqlite_master WHERE name=?", t)]
         now_lim = []
         for n, t in limits:
             r = q(f"SELECT used_percent,reset FROM {t} WHERE reset>? ORDER BY ts DESC LIMIT 1", time.time())
             now_lim.append(f"{n}: {r[0][0]:g}% (resets {time.strftime('%a %H:%M', time.localtime(r[0][1]))})" if r else f"{n}: —")
+        self.today = None
+        if ("7d", "quota7d") in limits:
+            with sqlite3.connect(f"file:{DB}?mode=ro", uri=True) as conn:
+                self.today = daily(conn, cfg, time.time())
+        if self.today:
+            mode = "even" if cfg["daily_quota_percent"] is None else "manual"
+            now_lim.append(f"today: {self.today['used']:.3g}/{self.today['quota']:.3g}% ({mode}) [d/[/]/D]")
+        else:
+            now_lim.append("daily quota: off [d]")
         self.sub_title = f"{' · '.join(now_lim)} · KILL SWITCH: {kill} [k] · period: {label} · buckets: {self.nbuckets}   [p/P] period  [+/-] buckets"
 
         per_day = {}
