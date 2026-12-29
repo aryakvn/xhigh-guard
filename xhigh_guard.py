@@ -111,7 +111,24 @@ def connect():
     db.execute("BEGIN IMMEDIATE")
     return db
 
-def setup(remove=False):
+def copy_files():
+    here = Path(__file__).resolve().parent
+    if here == HOME.resolve():
+        return
+    for name in ("xhigh_guard.py", "dashboard.py"):
+        content, target = (here / name).read_bytes(), HOME / name
+        if not target.exists() or target.read_bytes() != content:
+            atomic(target, content)
+
+def duplicate_hook():
+    """True when this is the plugin's hook but `install` also registered hooks in settings."""
+    if Path(__file__).resolve() == SCRIPT.resolve():
+        return False
+    hooks = (read_json(SETTINGS, {}) or {}).get("hooks") or {}
+    return any(h.get("args") == [str(SCRIPT), "hook"]
+               for groups in hooks.values() for g in groups for h in g.get("hooks", []))
+
+def setup(remove=False, plugin=False):
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     if SETTINGS.is_symlink():
         raise ValueError(f"Please merge settings manually. {SETTINGS} is a symlink.")
@@ -123,7 +140,7 @@ def setup(remove=False):
             group["hooks"] = [h for h in group.get("hooks", []) if h.get("args") != [str(SCRIPT), "hook"]]
             if not group["hooks"]:
                 groups.remove(group)
-        if not remove:
+        if not remove and not plugin:  # The plugin registers its own hooks.
             groups.append({"hooks": [dict(type="command", command=sys.executable,
                                           args=[str(SCRIPT), "hook"], timeout=10)]})
         if groups:
@@ -163,16 +180,18 @@ def setup(remove=False):
             settings["statusLine"] = installed
         if not CONFIG.exists():
             save_json(CONFIG, DEFAULT)
-        if Path(__file__).resolve() != SCRIPT.resolve():
-            atomic(SCRIPT, Path(__file__).read_bytes())
+        copy_files()
         connect().close()
     if SETTINGS.exists():
         backup = HOME / f"settings-{time.time_ns()}.bak"
         atomic(backup, SETTINGS.read_bytes())
         print("Settings backup", backup)
     save_json(SETTINGS, settings)
-    print("Removed hooks." if remove else "Installed hooks.", "Restart Claude Code.")
+    print("Removed hooks and status line." if remove else "Installed status line." if plugin
+          else "Installed hooks and status line.", "Restart Claude Code.")
     print("Config", CONFIG, "\nLog", DB)
+    if not remove:
+        print("Dashboard", HOME / "dashboard.py")
 
 def active(db, sid, agent):
     return db.execute("SELECT * FROM turns WHERE sid=? AND agent=? AND finish IS NULL",
@@ -476,6 +495,32 @@ def report(db, c, now):
         project, mins, high, *numbers = row
         print(f"{mins:8.2f} {high:8.2f}" + "".join(f"{n or 0:13,d}" for n in numbers), " ", project)
 
+def session(db, c, now, sid):
+    """Data for the Claude Code session panel (hooks/register.tsx)."""
+    sums = ("count(*) requests,coalesce(sum(input_tokens),0) input,coalesce(sum(output_tokens),0) output,"
+            "coalesce(sum(cache_read_input_tokens),0) cache_read,"
+            "coalesce(sum(cache_creation_input_tokens),0) cache_write")
+    rows = lambda sql: [dict(r) for r in db.execute(sql, dict(sid=sid, now=now, lease=LEASE))]
+    # Subagent requests count toward the prompt that was running when they were made.
+    turns = rows(f"""WITH main AS (
+      SELECT id,effort,start,finish IS NULL active,max(0,coalesce(finish,min(:now,seen+:lease))-start) seconds
+      FROM turns WHERE sid=:sid AND agent='' AND outcome!='blocked'
+    ), spent AS (
+      SELECT (SELECT id FROM main WHERE start<=r.ts+.001 ORDER BY start DESC,id DESC LIMIT 1) main_id,{sums}
+      FROM requests r JOIN turns t ON t.id=r.turn_id WHERE t.sid=:sid GROUP BY 1
+    )
+    SELECT effort,active,seconds,coalesce(input,0) input,coalesce(output,0) output,
+    coalesce(cache_read,0) cache_read,coalesce(cache_write,0) cache_write
+    FROM main LEFT JOIN spent ON main_id=id ORDER BY start,id""")
+    models = rows(f"SELECT coalesce(model,'?') model,{sums} FROM requests r JOIN turns t ON t.id=r.turn_id "
+                  "WHERE t.sid=:sid GROUP BY 1 ORDER BY sum(output_tokens) DESC")
+    context = rows("""SELECT input_tokens+cache_read_input_tokens+cache_creation_input_tokens n
+      FROM requests r JOIN turns t ON t.id=r.turn_id WHERE t.sid=:sid AND t.agent='' ORDER BY r.ts""")
+    b = budget(db, c, now)
+    return dict(turns=turns, models=models, context=[r["n"] for r in context],
+                guard=dict(minutes=b["seconds"]/60, max_minutes=c["minutes_per_5h"], tokens=b["tokens"],
+                           max_tokens=c["tokens_per_5h"], daily=b["daily"], kill_switch=c["kill_switch"]))
+
 def export(db, table):
     query = ("SELECT * FROM usage ORDER BY id" if table == "export" else
              "SELECT datetime(ts,'unixepoch') as observed_utc,sid,project,used_percent,"
@@ -490,23 +535,30 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=["install","uninstall","report","export","quota","hook","status","forward"],
-        help="Install or uninstall user hooks, report current usage, or export turn or quota CSV to stdout. "
-             "hook, status and forward are Claude Code entry points.")
+    parser.add_argument("command",choices=["install","uninstall","statusline","report","export","quota","session","hook","status","forward"],
+        help="Install or uninstall user hooks, set up only the status line (plugin installs), report current usage, or export turn or quota CSV to stdout. "
+             "session, hook, status and forward are Claude Code entry points.")
     mode = parser.parse_args().command
-    if mode in ("install","uninstall"):
-        setup(mode == "uninstall")
+    if mode in ("install","uninstall","statusline"):
+        setup(mode == "uninstall", mode == "statusline")
         return
     raw = sys.stdin.buffer.read() if mode in ("hook","status","forward") else None
     data = {}
     try:
         if raw is not None:
             data = json.loads(raw)
+        if mode == "hook":
+            if duplicate_hook():
+                return
+            if data.get("hook_event_name") == "SessionStart" and SCRIPT.exists():
+                copy_files()  # Plugin updates must also reach the status line's copy.
         c = config()
         with connect() as db:
             now = time.time()
             if mode == "report":
                 report(db,c,now)
+            elif mode == "session":
+                print(json.dumps(session(db,c,now,os.environ["CLAUDE_CODE_SESSION_ID"])))
             elif mode in ("export","quota"):
                 export(db,mode)
             else:

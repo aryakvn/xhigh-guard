@@ -5,17 +5,14 @@ import subprocess
 import time
 from datetime import date, timedelta
 import sqlite3
-from pathlib import Path
 
 from rich.text import Text
 from textual.app import App
 from textual.containers import Grid, Horizontal, VerticalScroll
 from textual.widgets import Footer, Header, Static
 
-from xhigh_guard import DEFAULT, PERIOD, daily, read_json, save_json
+from xhigh_guard import CONFIG, DB, DEFAULT, PERIOD, daily, read_json, save_json
 
-DB = Path(__file__).with_name("usage.sqlite3")
-CONFIG = Path(__file__).with_name("config.json")
 CACHED, UNCACHED, OUT = "#2ec4b6", "#ff9f1c", "#9d4edd"
 EFFORTS = {"low": "#06d6a0", "medium": "#4cc9f0", "high": "#ffd166", "xhigh": "#ff9f1c", "max": "#f72585"}
 PALETTE = ["#4cc9f0", "#f72585", "#ffd166", "#06d6a0", "#b5179e", "#ef476f", "#8ecae6", "#adb5bd"]
@@ -66,7 +63,7 @@ def donut(parts, r=6):
             d = math.hypot(x, y)
             if r * 0.5 <= d <= r + 0.3:
                 a = (math.atan2(x, -y) / (2 * math.pi)) % 1
-                t.append("██", next((c for b, c in bounds if a <= b), bounds[-1][1]))
+                t.append("██", next((c for b, c in bounds if a <= b), bounds[-1][1] if bounds else "#444444"))
             else:
                 t.append("  ")
         rows.append(t)

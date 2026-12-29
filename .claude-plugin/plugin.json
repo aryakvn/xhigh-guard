@@ -1,0 +1,7 @@
+{
+  "name": "xhigh-guard",
+  "description": "Usage tracker and effort guard: limits xhigh and max effort, with a token analytics dashboard",
+  "types": "./types/index.d.ts",
+  "author": { "name": "aryakvn" },
+  "repository": "https://github.com/aryakvn/xhigh-guard"
+}

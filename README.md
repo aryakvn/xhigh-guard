@@ -15,6 +15,7 @@ XHigh Guard integrates with Claude Code hooks and its status line to provide usa
 - **Token Analytics** — Record input, output, cache-read, and cache-creation tokens.
 - **Allowance Monitoring** — Monitor Claude's five-hour usage window and account utilization when available.
 - **Interactive Dashboard** — Explore usage statistics, token distribution, model consumption, and project breakdowns.
+- **Session Panel** — Follow the current session's tokens, context and limits beside the chat in Claude Code.
 - **Configurable Limits** — Set per-turn, five-hour time, token, and account-usage thresholds.
 - **Kill Switch** — Temporarily disable new requests through the dashboard.
 - **Local Storage** — Keep usage history in a local SQLite database.
@@ -32,6 +33,29 @@ Dashboard dependencies:
 - [Rich](https://github.com/Textualize/rich)
 
 ## Installation
+
+### Plugin (recommended)
+
+Inside Claude Code:
+
+```text
+/plugin marketplace add aryakvn/xhigh-guard
+/plugin install xhigh-guard@xhigh-guard
+```
+
+Restart Claude Code, then run:
+
+```text
+/xhigh-guard:setup
+```
+
+The plugin registers the hooks. Plugins cannot set the main status line, so `setup` does that and copies the dashboard to `~/.claude/xhigh-guard/`. The status line supplies the account usage data that percentage limits and quotas need. Restart Claude Code once more afterwards.
+
+The plugin runs `python3`, which must be on your `PATH`. If it is not (common on Windows), use the manual installation.
+
+For the dashboard, also run `pip install textual rich`.
+
+### Manual
 
 Clone the repository:
 
@@ -58,6 +82,7 @@ The installer automatically:
 
 - Registers the required Claude Code hooks.
 - Configures the status line.
+- Copies the guard and `dashboard.py` to `~/.claude/xhigh-guard/`.
 - Creates a dedicated configuration directory.
 - Initializes the local SQLite database.
 - Backs up the existing Claude Code settings before modifying them.
@@ -72,6 +97,7 @@ Run the following commands from the repository directory:
 |---|---|
 | `install` | Install Claude Code hooks and status line |
 | `uninstall` | Remove XHigh Guard integration |
+| `statusline` | Install only the status line (used by the plugin) |
 | `report` | Display usage statistics in the terminal |
 | `export` | Export usage history as CSV |
 | `quota` | Export quota observations as CSV |
@@ -95,12 +121,22 @@ python xhigh_guard.py quota > quota.csv
 python xhigh_guard.py uninstall
 ```
 
+### Session Panel
+
+With the plugin installed, open a panel beside the chat that follows the current session:
+
+```text
+/usage-panel
+```
+
+It shows the token mix, tokens per prompt, context size per request, models, estimated cost, and the 5h, 7d and guard limits. It updates after each batch of tool calls and at the end of each turn.
+
 ### Interactive Dashboard
 
-Launch the analytics dashboard:
+Launch the analytics dashboard from any directory:
 
 ```bash
-python dashboard.py
+python ~/.claude/xhigh-guard/dashboard.py
 ```
 
 The dashboard provides an overview of token consumption, including:
@@ -174,6 +210,7 @@ All usage data is stored locally:
 ~/.claude/
 └── xhigh-guard/
     ├── config.json
+    ├── dashboard.py
     ├── usage.sqlite3
     ├── xhigh_guard.py
     └── settings-*.bak
@@ -185,7 +222,14 @@ No external database or dedicated server is required.
 
 ## Uninstallation
 
-To remove XHigh Guard from Claude Code:
+If you installed the plugin, restore the status line first, then remove the plugin:
+
+```text
+/xhigh-guard:uninstall
+/plugin uninstall xhigh-guard@xhigh-guard
+```
+
+For a manual installation:
 
 ```bash
 python xhigh_guard.py uninstall
