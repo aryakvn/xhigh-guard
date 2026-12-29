@@ -155,6 +155,16 @@ The dashboard provides an overview of token consumption, including:
 - Cache hit rate, and uncached input over time
 - Turn durations and API error rate
 
+The filter bar at the top narrows the dashboard to matching usage. Filters combine:
+
+| Field | Matches |
+|---|---|
+| Path | A project folder and everything below it, e.g. `~/work` |
+| Path contains | A keyword anywhere in the project path, ignoring case |
+| Project, Model, Effort | One value from the list |
+
+Press `Enter` or leave a text field to apply it. The 5h and 7d limits, the forecast and the daily quota always cover the whole account. The lists show what was recorded when the dashboard started.
+
 Costs are estimates at Anthropic's API list prices, not what a subscription charges. The price table is `PRICES` in `dashboard.py`. Cache lifetimes are not recorded, so main-agent cache writes are priced at the 1-hour rate and subagent writes at the 5-minute rate.
 
 #### Keyboard Shortcuts
@@ -165,6 +175,9 @@ Costs are estimates at Anthropic's API list prices, not what a subscription char
 | `Q` | Quit |
 | `K` | Toggle kill switch |
 | `X` | End all Claude sessions (press twice to confirm) |
+| `F` | Go to the filter bar |
+| `Esc` | Leave the filter bar |
+| `C` | Clear all filters |
 | `P` / `Shift+P` | Change reporting period |
 | `+` / `-` | Adjust chart buckets |
 | `D` | Toggle even daily quota |

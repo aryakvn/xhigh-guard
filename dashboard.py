@@ -4,6 +4,7 @@ from bisect import bisect_right
 from collections import Counter
 from functools import lru_cache
 import math
+import os
 import subprocess
 import time
 from datetime import date, timedelta
@@ -12,7 +13,7 @@ import sqlite3
 from rich.text import Text
 from textual.app import App
 from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
-from textual.widgets import Footer, Header, Static
+from textual.widgets import Footer, Header, Input, Select, Static
 
 from xhigh_guard import CONFIG, DB, DEFAULT, PERIOD, daily, read_json, save_json
 
@@ -36,6 +37,7 @@ DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 
 PERIODS = [("1h", 3600), ("6h", 6 * 3600), ("24h", 86400), ("7d", 7 * 86400), ("30d", 30 * 86400), ("all", None)]
 since = 0.0  # set by the app; the temp view `req` hides requests older than this
+on_turn, on_req = "1", "1"  # filter bar as SQL conditions on turns t and requests r, set by the app
 
 
 @lru_cache
@@ -53,9 +55,35 @@ def cost(model, agent, inp, out, read, write):
     return p_read * read / 1e6, p_in * write * (1.25 if agent else 2) / 1e6, p_in * 5 * out / 1e6, p_in * inp / 1e6
 
 
+def lit(s):
+    """Views cannot take bound parameters, so filter text is embedded as an SQL string literal."""
+    return "'" + s.replace("'", "''") + "'"
+
+
+def filters(path="", keyword="", project="", model="", effort=""):
+    """Filter bar values → (on_turn, on_req). path matches that folder and everything below it."""
+    turn, req = [], []
+    if path := path.strip():
+        root = os.path.expanduser(path).replace("\\", "/").rstrip("/") + "/"
+        turn.append(f"substr(replace(t.project,'\\','/')||'/',1,{len(root)})={lit(root)}")
+    if keyword := keyword.strip():
+        turn.append(f"instr(lower(t.project),lower({lit(keyword)}))")
+    if project:
+        turn.append(f"t.project={lit(project)}")
+    if effort:
+        turn.append(f"t.effort={lit(effort)}")
+    if model:
+        req.append(f"r.model={lit(model)}")
+    return " AND ".join(turn) or "1", " AND ".join(req) or "1"
+
+
 def q(sql, *a):
+    """Runs sql with two filtered views: `req` (period and filter bar) and `trn` (turns, filter bar only)."""
     with sqlite3.connect(f"file:{DB}?mode=ro", uri=True) as c:
-        c.execute(f"CREATE TEMP VIEW req AS SELECT * FROM requests WHERE ts>={since!r}")
+        c.execute("CREATE TEMP VIEW req AS SELECT r.* FROM requests r LEFT JOIN turns t ON t.id=r.turn_id "
+                  f"WHERE r.ts>={since!r} AND {on_turn} AND {on_req}")
+        c.execute(f"CREATE TEMP VIEW trn AS SELECT * FROM turns t WHERE {on_turn}"
+                  + (f" AND id IN (SELECT turn_id FROM requests r WHERE {on_req})" if on_req != "1" else ""))
         return c.execute(sql, a).fetchall()
 
 
@@ -188,7 +216,10 @@ def limit_bars(rows, width, scale=None):
 
 class Dashboard(App):
     TITLE = "Claude token analytics"
-    BINDINGS = [("r", "refresh", "Refresh"), ("q", "quit", "Quit"), ("k", "kill", "Kill switch"), ("x", "end_sessions", "End all sessions"),
+    AUTO_FOCUS = "VerticalScroll"  # not the filter bar, whose text fields would swallow the single-key shortcuts
+    BINDINGS = [("r", "refresh", "Refresh"), ("q", "quit", "Quit"),
+                ("f", "focus_filters", "Filter"), ("c", "clear_filters", "Clear filters"), ("escape", "leave_filters", "Back"),
+                ("k", "kill", "Kill switch"), ("x", "end_sessions", "End all sessions"),
                 ("d", "daily_even", "Even daily quota"), ("right_square_bracket", "daily_override(1)", "Quota +"),
                 ("left_square_bracket", "daily_override(-1)", "Quota -"), ("D", "daily_override(0)", "Clear override"),
                 ("p", "period(1)", "Period +"), ("P", "period(-1)", "Period -"),
@@ -203,10 +234,28 @@ class Dashboard(App):
     .full { height: auto; margin: 1 1 0 1; }
     .half { grid-size: 1; margin: 1 0 0 0; }
     .wide .half { grid-size: 2; }
+    #filters { height: 3; padding: 0 1; }
+    #filters > * { width: 1fr; height: 3; border: round $primary; padding: 0 1; background: transparent; }
+    #filters > *:focus, #filters > *:focus-within { border: round $accent; }
+    #filters SelectCurrent { border: none; padding: 0; background: transparent; }
     """
 
     def compose(self):
         yield Header()
+        # shortcut: the dropdowns list what was recorded at startup; reload them in action_refresh if that gets in the way
+        projects = sorted((short(p), p) for p, in q("SELECT DISTINCT project FROM turns WHERE project!=''"))
+        models = [(m, m) for m, in q("SELECT DISTINCT model FROM requests WHERE model NOT LIKE '<%' ORDER BY 1")]
+        efforts = [(e, e) for e, in q("SELECT DISTINCT effort FROM turns WHERE effort!=''")]
+        efforts.sort(key=lambda e: list(EFFORTS).index(e[0]) if e[0] in EFFORTS else 99)
+        with Horizontal(id="filters"):
+            for name, title, hint in (("path", "Path", "/folder and below"), ("keyword", "Path contains", "keyword")):
+                field = Input(id=name, placeholder=hint)
+                field.border_title = title
+                yield field
+            for name, options in (("project", projects), ("model", models), ("effort", efforts)):
+                field = Select([("All", "")] + [(Text(label), v) for label, v in options], id=name, value="", allow_blank=False)
+                field.border_title = name.capitalize()
+                yield field
         with VerticalScroll():
             for row in (range(4), range(4, 8)):
                 with Horizontal(classes="kpis"):
@@ -239,6 +288,34 @@ class Dashboard(App):
     def on_mount(self):
         self.action_refresh()
         self.call_after_refresh(self.action_refresh)  # cards have no width until first layout
+
+    def apply_filters(self):
+        global on_turn, on_req
+        new = filters(**{w.id: w.value for w in self.query("#filters > *")})
+        if new != (on_turn, on_req):
+            on_turn, on_req = new
+            self.action_refresh()
+
+    # Text fields apply on Enter or when left, not per key: a refresh can take a second.
+    def on_input_submitted(self):
+        self.apply_filters()
+
+    def on_input_blurred(self):
+        self.apply_filters()
+
+    def on_select_changed(self):
+        self.apply_filters()
+
+    def action_focus_filters(self):
+        self.query_one("#path").focus()
+
+    def action_leave_filters(self):
+        self.query_one(VerticalScroll).focus()
+
+    def action_clear_filters(self):
+        for w in self.query("#filters > *"):
+            w.value = ""
+        self.apply_filters()
 
     def action_period(self, d):
         self.period = (self.period + d) % len(PERIODS)
@@ -331,18 +408,19 @@ class Dashboard(App):
             period = PERIOD if n == "5h" else 7 * 86400
             rises = q(f"SELECT * FROM (SELECT ts,used_percent-coalesce(lag(used_percent) OVER w,0),coalesce(lag(ts) OVER w,reset-{period}) "
                       f"FROM {t} WINDOW w AS (PARTITION BY reset ORDER BY ts)) WHERE ts>=?", since)
-            reqs = q(f"SELECT r.ts,t.project,{USAGE} FROM requests r JOIN turns t ON t.id=r.turn_id WHERE r.ts>? ORDER BY r.ts",
+            reqs = q(f"SELECT r.ts,t.project,{on_turn} AND {on_req},{USAGE} FROM requests r JOIN turns t ON t.id=r.turn_id WHERE r.ts>? ORDER BY r.ts",
                      min((t0 for _, _, t0 in rises), default=0)) if rises else []
-            spent = [(proj, sum(cost(*u))) for _, proj, *u in reqs]  # not an SQL function: per-row callbacks stall on the GIL
+            spent = [(proj, shown, sum(cost(*u))) for _, proj, shown, *u in reqs]  # not an SQL function: per-row callbacks stall on the GIL
             times, share = [r[0] for r in reqs], Counter()
             for ts, dp, t0 in rises:
                 part = spent[bisect_right(times, t0):bisect_right(times, ts)]
-                tot = sum(c for _, c in part)
-                for proj, c in part:
-                    share[proj] += dp * c / tot if tot else 0
+                tot = sum(c for _, _, c in part)
+                for proj, shown, c in part:
+                    if shown:
+                        share[proj] += dp * c / tot if tot else 0
             rows = list(share.items())
             other = sum(dp for _, dp, _ in rises) - sum(share.values())
-            if other > 0.05:  # increases with no requests logged here: other machines, claude.ai, or sessions without hooks
+            if other > 0.05 and (on_turn, on_req) == ("1", "1"):  # increases with no requests logged here: other machines, claude.ai, or sessions without hooks
                 rows.append(("(no local requests)", other))
             for proj, v in rows:
                 by_proj.setdefault(short(proj), {})[n] = v
@@ -414,6 +492,8 @@ class Dashboard(App):
             pd = max(range(7), key=lambda d: sum(hw[d]))
             ph = max(range(24), key=lambda h: sum(r[h] for r in hw))
             self.query_one("#c9").border_title = f"Tokens by weekday × hour · busiest day: {DAYS[pd]} · busiest hour: {ph:02}:00"
+        else:
+            self.query_one("#c9").border_title = "Tokens by weekday × hour"
 
         self.costs()
         n_b = self.nbuckets
@@ -488,14 +568,14 @@ class Dashboard(App):
             sessions.setdefault(sid, (project, ts, [0, 0]))[2][agent] += sum(parts)
         total, sub = sum(kinds), sum(s for _, s in projects.values())
         hit = q(f"SELECT 100.0*sum(cache_read_input_tokens)/sum({UNC}+cache_read_input_tokens) FROM req")[0][0]
-        prompts, failed = q("SELECT count(*),coalesce(sum(outcome='StopFailure'),0) FROM turns "
+        prompts, failed = q("SELECT count(*),coalesce(sum(outcome='StopFailure'),0) FROM trn "
                             "WHERE agent='' AND outcome!='blocked' AND start>=?", since)[0]
         for i, (v, lbl, note) in enumerate(((usd(total), "API-EQUIVALENT COST", f"{usd(total / prompts)}/prompt" if prompts else ""),
                                             (percent(hit), "CACHE HIT RATE", "of input"),
                                             (percent(100 * sub / total if total else None), "SUBAGENTS", "of cost")), 4):
             self.query_one(f"#k{i}").update(Text.assemble((f"{v}\n", "bold"), (f"{lbl}  {note}", "dim")))
 
-        secs = sorted(r[0] for r in q("SELECT finish-start FROM turns WHERE agent='' AND outcome='Stop' AND start>=?", since))
+        secs = sorted(r[0] for r in q("SELECT finish-start FROM trn WHERE agent='' AND outcome='Stop' AND start>=?", since))
         c = self.query_one("#c19")
         if secs:
             names = ("<30s", "<1m", "<2m", "<5m", "<10m", "<30m", "<1h", "1h+")
@@ -508,6 +588,7 @@ class Dashboard(App):
             c.update("no completed turns in this period")
 
         if not total:
+            self.query_one("#c15").border_title = "Cost by context size"
             for i in (14, 15, 16, 17):
                 self.query_one(f"#c{i}").update("no data in this period")
             return

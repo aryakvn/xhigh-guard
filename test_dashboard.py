@@ -56,4 +56,39 @@ with tempfile.TemporaryDirectory() as tmp:
     assert seen["c16"].index("x/large") < seen["c16"].index("x/small"), "most expensive first"
     assert "25% from requests above 200K" in seen["c15"]
     assert "median 1m" in seen["c19"] and "50.0% API errors" in seen["c19"]
+
+    def ids(**fields):
+        d.on_turn, d.on_req = d.filters(**fields)
+        got = [i for i, in d.q("SELECT id FROM trn ORDER BY id")], [k for k, in d.q("SELECT key FROM req ORDER BY key")]
+        d.on_turn, d.on_req = "1", "1"
+        return got
+    every, small = ([1, 2, 3], ["a", "b", "c"]), ([1], ["a"])
+    assert ids() == ids(path="/x/") == ids(path="/") == ids(model="claude-opus-5-6") == ids(effort="high") == every
+    assert ids(path="/x/small") == ids(keyword="SMA") == ids(project="/x/small") == small
+    assert ids(path="/x/sm") == ids(keyword="%") == ids(keyword="it's") == ids(model="other") == ids(path="/x/small", keyword="large") == ([], [])
+
+    async def type_filter():
+        app = d.Dashboard()
+        card = lambda i: f"{app.query_one(i).border_title or ''}\n{app.query_one(i).render()}"
+        async with app.run_test(size=(180, 60)) as pilot:
+            await pilot.press("f", *"/x/small", "enter")
+            await pilot.pause()
+            assert "$2.00" in card("#k4") and "x/large" not in card("#c16")
+            assert "x/small" in card("#c11") and "x/large" not in card("#c11") and "no local requests" not in card("#c11")
+            assert "5h 60% · 7d 160%" in card("#k7"), "limits are account-wide, whatever the filter"
+            await pilot.press(*"kq")
+            assert app.query_one("#path").value == "/x/smallkq", "shortcut keys are plain text in a field"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert "$0.00" in card("#k4") and "no data" in card("#c16"), "leaving a field applies it"
+            await pilot.press("c")
+            await pilot.pause()
+            assert "$8.00" in card("#k4")
+            app.query_one("#project").value = "/x/large"
+            await pilot.pause()
+            assert "$6.00" in card("#k4") and "no completed turns" in card("#c19")
+            await pilot.press("c")
+            await pilot.pause()
+            assert "$8.00" in card("#k4")
+    asyncio.run(type_filter())
 print("ok")
