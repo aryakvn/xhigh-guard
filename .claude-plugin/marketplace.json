@@ -1,0 +1,12 @@
+{
+  "name": "xhigh-guard",
+  "description": "Usage tracker and effort guard for Claude Code",
+  "owner": { "name": "aryakvn" },
+  "plugins": [
+    {
+      "name": "xhigh-guard",
+      "source": "./",
+      "description": "Usage tracker and effort guard: limits xhigh and max effort, with a token analytics dashboard"
+    }
+  ]
+}
