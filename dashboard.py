@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Token analytics TUI over usage.sqlite3. Keys: r refresh, q quit."""
+from bisect import bisect_right
+from collections import Counter
+from functools import lru_cache
 import math
 import subprocess
 import time
@@ -8,24 +11,46 @@ import sqlite3
 
 from rich.text import Text
 from textual.app import App
-from textual.containers import Grid, Horizontal, VerticalScroll
+from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.widgets import Footer, Header, Static
 
 from xhigh_guard import CONFIG, DB, DEFAULT, PERIOD, daily, read_json, save_json
 
 CACHED, UNCACHED, OUT = "#2ec4b6", "#ff9f1c", "#9d4edd"
+MAIN, SUB, FORECAST = "#338ced", "#e24d8b", "#6e7681"
 EFFORTS = {"low": "#06d6a0", "medium": "#4cc9f0", "high": "#ffd166", "xhigh": "#ff9f1c", "max": "#f72585"}
 PALETTE = ["#4cc9f0", "#f72585", "#ffd166", "#06d6a0", "#b5179e", "#ef476f", "#8ecae6", "#adb5bd"]
 TOTAL = "input_tokens+output_tokens+cache_read_input_tokens+cache_creation_input_tokens"
 UNC = "input_tokens+cache_creation_input_tokens"
-# shortcut: API price ratios, ignores model differences (Haiku vs Opus); weight by model if attribution looks off
-COST = "r.input_tokens+1.25*r.cache_creation_input_tokens+0.1*r.cache_read_input_tokens+5*r.output_tokens"
+# $ per MTok (input, cache read) by model prefix, first match wins; output is 5x input on every model.
+# https://platform.claude.com/docs/en/about-claude/pricing as of 2026-12-29. Unknown models count as current Opus.
+PRICES = {"claude-fable-5-2": (8, .2), "claude-fable-5-1": (10, .25), "claude-fable": (10, 1),
+          "claude-opus-5-6": (4, .2), "claude-opus-5-5": (4, .2), "claude-opus": (5, .5),
+          "claude-sonnet-5-6": (2, .1), "claude-sonnet-5-5": (2, .1), "claude-sonnet-5": (2, .2), "claude-sonnet": (3, .3),
+          "claude-haiku-5-5": (.1, .01), "claude-haiku": (1, .1), "": (4, .2)}
+COST_KINDS = ("Cache read", "Cache write", "Output", "Uncached input")
+USAGE = "r.model,t.agent,r.input_tokens,r.output_tokens,r.cache_read_input_tokens,r.cache_creation_input_tokens"
 HEAT = ["#2d333b", "#0e4429", "#006d32", "#26a641", "#39d353"]  # GitHub contribution greens
 DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 
 
 PERIODS = [("1h", 3600), ("6h", 6 * 3600), ("24h", 86400), ("7d", 7 * 86400), ("30d", 30 * 86400), ("all", None)]
 since = 0.0  # set by the app; the temp view `req` hides requests older than this
+
+
+@lru_cache
+def prices(model):
+    return next(v for k, v in PRICES.items() if (model or "").startswith(k))
+
+
+def cost(model, agent, inp, out, read, write):
+    """USAGE columns of one request → API price in dollars for each of COST_KINDS."""
+    p_in, p_read = prices(model)
+    if (model or "").startswith("claude-haiku-5-5") and inp + read + write > 100_000:  # its long-prompt rate card
+        p_in, p_read = p_in * 5, p_read * 5
+    # shortcut: cache TTL is not recorded, so main-agent writes count as 1h (2x) and subagent writes as 5m (1.25x),
+    # which is what Claude Code mostly sends; store the TTL split in xhigh_guard.record if that changes
+    return p_read * read / 1e6, p_in * write * (1.25 if agent else 2) / 1e6, p_in * 5 * out / 1e6, p_in * inp / 1e6
 
 
 def q(sql, *a):
@@ -39,6 +64,14 @@ def fmt(n):
         if abs(n) >= s:
             return f"{n / s:.2f}{u}"
     return str(int(n))
+
+
+def usd(v):
+    return f"${v:,.0f}" if v >= 100 else f"${v:.2f}"
+
+
+def percent(v):
+    return "—" if v is None else f"{v:.3g}%"
 
 
 def short(p):
@@ -79,7 +112,7 @@ def donut(parts, r=6):
     return out
 
 
-def bars(rows, width=34):
+def bars(rows, width=34, f=fmt):
     """rows: [(label, [(value, color), ...])] stacked horizontal bars, scaled to the largest."""
     mx = max((sum(v for v, _ in s) for _, s in rows), default=0) or 1
     out = Text()
@@ -90,25 +123,34 @@ def bars(rows, width=34):
             n = round(v / mx * width)
             out.append("█" * n, c)
             used += n
-        out.append(" " * (width - used) + f" {fmt(sum(v for v, _ in segs)):>8}\n")
+        out.append(" " * (width - used) + f" {f(sum(v for v, _ in segs)):>8}\n")
     return out
 
 
-def histogram(buckets, height=9, color=CACHED, w=6):
-    """buckets: [(label, value)] → vertical bars with eighth-block tops."""
-    mx = max((v for _, v in buckets), default=0) or 1
+def histogram(buckets, height=9, color=CACHED, w=6, f=fmt, mx=None):
+    """buckets: [(label, value)] → vertical bars with eighth-block tops. color: one, or one per bucket; mx: fixed scale."""
+    mx = mx or max((v or 0 for _, v in buckets), default=0) or 1
+    colors = [color] * len(buckets) if isinstance(color, str) else color
     ticks = " ▁▂▃▄▅▆▇█"
-    out = Text()
+    out = Text().append(f"max {f(mx)}\n", "dim")
     for lvl in range(height, 0, -1):
-        for _, v in buckets:
-            e = v / mx * height * 8 - (lvl - 1) * 8
-            out.append(ticks[max(0, min(8, int(e)))] * (w - 1) + " ", color)
-        out.append(f"{'  ' + fmt(mx) if lvl == height else ''}\n")
+        for (_, v), c in zip(buckets, colors):
+            e = (v or 0) / mx * height * 8 - (lvl - 1) * 8
+            out.append(ticks[max(0, min(8, int(e)))] * (w - 1) + " ", c)
+        out.append("\n")
     for l, _ in buckets:
         out.append(f"{l[:w - 1]:<{w}}", "dim")
     out.append("\n")
     for _, v in buckets:
-        out.append(f"{fmt(v)[:w - 1]:<{w}}", "bold")
+        out.append(f"{f(v)[:w - 1]:<{w}}", "bold")
+    return out
+
+
+def binned(rows, edges):
+    """rows: [(x, weight)] → summed weight per bin; bin i holds x < edges[i], the last one everything above."""
+    out = [0] * (len(edges) + 1)
+    for x, v in rows:
+        out[bisect_right(edges, x)] += v
     return out
 
 
@@ -158,28 +200,40 @@ class Dashboard(App):
     .kpi, .card { border: round $primary; padding: 0 1; height: auto; }
     .kpi { width: 1fr; height: 5; content-align: center middle; }
     .card { height: auto; min-height: 8; }
-    #c6, #c7, #c8, #c9, #c10, #c11 { column-span: 2; }
-    .wide #c8, .wide #c9 { column-span: 1; }
+    .full { height: auto; margin: 1 1 0 1; }
+    .half { grid-size: 1; margin: 1 0 0 0; }
+    .wide .half { grid-size: 2; }
     """
 
     def compose(self):
         yield Header()
         with VerticalScroll():
-            with Horizontal(classes="kpis"):
-                for i in range(4):
-                    yield Static(id=f"k{i}", classes="kpi")
-            with Grid():
-                for i, t in enumerate(("Token mix", "Top models", "Top projects by total tokens",
-                                       "Per project: uncached + output (cache reads excluded)",
-                                       "Tokens over time", "Request size histogram (tokens/request)",
-                                       "Model × effort: uncached + output (cache reads excluded)",
-                                       "Top projects by total tokens, split by effort",
-                                       "Tokens per day", "Tokens by weekday × hour",
-                                       "Peak 5h / 7d limit usage per day",
-                                       "Limit usage by project (%-points, each increase split by token cost in that interval)")):
-                    c = Static(id=f"c{i}", classes="card")
-                    c.border_title = t
-                    yield c
+            for row in (range(4), range(4, 8)):
+                with Horizontal(classes="kpis"):
+                    for i in row:
+                        yield Static(id=f"k{i}", classes="kpi")
+            cards = []
+            for i, t in enumerate(("Token mix", "Top models", "Top projects by total tokens",
+                                   "Per project: uncached + output (cache reads excluded)",
+                                   "Tokens over time", "Request size histogram (tokens/request)",
+                                   "Model × effort: uncached + output (cache reads excluded)",
+                                   "Top projects by total tokens, split by effort",
+                                   "Tokens per day", "Tokens by weekday × hour",
+                                   "Peak 5h / 7d limit usage per day",
+                                   "Limit usage by project (%-points, each increase split by token cost in that interval)",
+                                   "5h limit: current window", "7d limit: current window",
+                                   "Cost by token type (share of API-equivalent cost)", "Cost by context size",
+                                   "Cost by project: main agent vs subagents", "Costliest sessions (project, first request)",
+                                   "Uncached share of input", "Turn duration")):
+                c = Static(id=f"c{i}", classes="card")
+                c.border_title = t
+                cards.append(c)
+            # Full-width cards sit outside the grids: Textual over-measures auto rows that contain column-span cells.
+            yield Grid(*cards[:6])
+            yield Vertical(*cards[6:8], classes="full")
+            yield Grid(*cards[8:10], classes="half")
+            yield Vertical(*cards[10:12], classes="full")
+            yield Grid(*cards[12:], classes="half")
         yield Footer()
 
     def on_mount(self):
@@ -228,7 +282,7 @@ class Dashboard(App):
         self.action_refresh()
 
     def on_resize(self):
-        # weekday×hour heatmap needs ~66 cols, so the last two cards sit side by side only when both fit
+        # weekday×hour heatmap needs ~66 cols, so half-width cards sit side by side only when both fit
         self.screen.set_class(self.size.width >= 140, "wide")
         self.call_after_refresh(self.action_refresh)  # redraw once cards have their new widths
 
@@ -240,9 +294,11 @@ class Dashboard(App):
         kill = "ON" if cfg["kill_switch"] else "off"
         # quota7d only exists once the updated guard has run
         limits = [(n, t) for n, t in (("5h", "quota"), ("7d", "quota7d")) if q("SELECT 1 FROM sqlite_master WHERE name=?", t)]
-        now_lim = []
+        now_lim, live = [], {}
         for n, t in limits:
             r = q(f"SELECT used_percent,reset FROM {t} WHERE reset>? ORDER BY ts DESC LIMIT 1", time.time())
+            if r:
+                live[n] = (t, *r[0])
             now_lim.append(f"{n}: {r[0][0]:g}% (resets {time.strftime('%a %H:%M', time.localtime(r[0][1]))})" if r else f"{n}: —")
         self.today = None
         if ("7d", "quota7d") in limits:
@@ -254,6 +310,8 @@ class Dashboard(App):
         else:
             now_lim.append("daily quota: off [d]")
         self.sub_title = f"{' · '.join(now_lim)} · KILL SWITCH: {kill} [k] · period: {label} · buckets: {self.nbuckets}   [p/P] period  [+/-] buckets"
+
+        self.forecast(live)
 
         per_day = {}
         for n, t in limits:
@@ -271,12 +329,19 @@ class Dashboard(App):
         by_proj = {}
         for n, t in limits:
             period = PERIOD if n == "5h" else 7 * 86400
-            inc = (f"WITH d AS (SELECT ts,used_percent-coalesce(lag(used_percent) OVER w,0) dp,"
-                   f"coalesce(lag(ts) OVER w,reset-{period}) t0 FROM {t} WINDOW w AS (PARTITION BY reset ORDER BY ts)) ")
-            rows = q(inc + f"SELECT project,sum(x) FROM (SELECT t.project,d.dp*sum({COST})/sum(sum({COST})) OVER (PARTITION BY d.ts) x "
-                     "FROM d JOIN requests r ON r.ts>d.t0 AND r.ts<=d.ts JOIN turns t ON t.id=r.turn_id "
-                     "WHERE d.ts>=? GROUP BY d.ts,t.project) GROUP BY 1", since)
-            other = (q(inc + "SELECT sum(dp) FROM d WHERE ts>=?", since)[0][0] or 0) - sum(v or 0 for _, v in rows)
+            rises = q(f"SELECT * FROM (SELECT ts,used_percent-coalesce(lag(used_percent) OVER w,0),coalesce(lag(ts) OVER w,reset-{period}) "
+                      f"FROM {t} WINDOW w AS (PARTITION BY reset ORDER BY ts)) WHERE ts>=?", since)
+            reqs = q(f"SELECT r.ts,t.project,{USAGE} FROM requests r JOIN turns t ON t.id=r.turn_id WHERE r.ts>? ORDER BY r.ts",
+                     min((t0 for _, _, t0 in rises), default=0)) if rises else []
+            spent = [(proj, sum(cost(*u))) for _, proj, *u in reqs]  # not an SQL function: per-row callbacks stall on the GIL
+            times, share = [r[0] for r in reqs], Counter()
+            for ts, dp, t0 in rises:
+                part = spent[bisect_right(times, t0):bisect_right(times, ts)]
+                tot = sum(c for _, c in part)
+                for proj, c in part:
+                    share[proj] += dp * c / tot if tot else 0
+            rows = list(share.items())
+            other = sum(dp for _, dp, _ in rises) - sum(share.values())
             if other > 0.05:  # increases with no requests logged here: other machines, claude.ai, or sessions without hooks
                 rows.append(("(no local requests)", other))
             for proj, v in rows:
@@ -321,9 +386,9 @@ class Dashboard(App):
         self.query_one("#c7").update(bars([(short(p), [(d.get(e, 0), col[e]) for e in efforts]) for p, d in rows], width=60)
                                      + Text.assemble("\n", *(x for e in efforts for x in (("█", col[e]), f" {e}  "))))
 
-        me = q(f"SELECT r.model,coalesce(t.effort,'?'),sum(r.{UNC.replace('+', '+r.')}),sum(r.output_tokens) "
+        me = q(f"SELECT r.model,coalesce(t.effort,'?'),sum(r.{UNC.replace('+', '+r.')}) u,sum(r.output_tokens) o "
                "FROM req r JOIN turns t ON t.id=r.turn_id WHERE r.model NOT LIKE '<%' GROUP BY 1,2 "
-               "ORDER BY 3+4 DESC LIMIT 15")
+               "ORDER BY u+o DESC LIMIT 15")
         self.query_one("#c6").update(bars([(f"{m.replace('claude-', '')} {e}", [(u, UNCACHED), (o, OUT)]) for m, e, u, o in me], width=60)
                                      + Text.assemble(("\n█", UNCACHED), " uncached (input+cache write)  ", ("█", OUT), " output"))
 
@@ -350,12 +415,13 @@ class Dashboard(App):
             ph = max(range(24), key=lambda h: sum(r[h] for r in hw))
             self.query_one("#c9").border_title = f"Tokens by weekday × hour · busiest day: {DAYS[pd]} · busiest hour: {ph:02}:00"
 
+        self.costs()
         n_b = self.nbuckets
         w = max(3, (self.query_one("#c4").size.width - 4) // n_b)
         lo, hi = q("SELECT min(ts),max(ts) FROM req")[0]
         if lo is None:
-            self.query_one("#c4").update("no data in this period")
-            self.query_one("#c5").update("no data in this period")
+            for c in ("#c4", "#c5", "#c18"):
+                self.query_one(c).update("no data in this period")
             return
         span = max(hi - lo, 1)
         got = dict(q(f"SELECT min({n_b - 1},cast((ts-{lo})*{n_b}/{span} AS int)),sum({TOTAL}) FROM req GROUP BY 1"))
@@ -363,6 +429,10 @@ class Dashboard(App):
         lab = lambda i: time.strftime(f, time.localtime(lo + span * i / n_b))
         self.query_one("#c4").update(histogram([(lab(i), got.get(i, 0)) for i in range(n_b)], color=CACHED, w=w))
         self.query_one("#c4").border_title = f"Tokens per bucket ({fmt_dur(span / n_b)} each)"
+        got = dict(q(f"SELECT min({n_b - 1},cast((ts-{lo})*{n_b}/{span} AS int)),100.0*sum({UNC})/sum({UNC}+cache_read_input_tokens) "
+                     "FROM req GROUP BY 1"))
+        self.query_one("#c18").update(histogram([(lab(i), got.get(i)) for i in range(n_b)], color=UNCACHED, w=w, f=percent))
+        self.query_one("#c18").border_title = f"Uncached share of input ({fmt_dur(span / n_b)} buckets, lower is cheaper)"
 
         sizes = [r[0] for r in q(f"SELECT {TOTAL} FROM req WHERE {TOTAL}>0")]
         if sizes:  # log-spaced bins from smallest to largest request
@@ -374,6 +444,91 @@ class Dashboard(App):
             self.query_one("#c5").update(histogram([("<" + fmt(edge(i)).replace(".00", ""), c) for i, c in enumerate(counts)], color=OUT, w=w))
         else:
             self.query_one("#c5").update("no data in this period")
+
+    def forecast(self, live):
+        """Current 5h and 7d windows: observed usage, then the average pace so far carried on to the reset."""
+        now = time.time()
+        ends, full = [], []
+        for card, n, period, parts, f in (("#c12", "5h", PERIOD, 10, "%H:%M"), ("#c13", "7d", 7 * 86400, 7, "%a")):
+            c = self.query_one(card)
+            if n not in live:
+                c.border_title = f"{n} limit: current window"
+                c.update("no limit reading for the current window")
+                continue
+            t, used, reset = live[n]
+            start, step = reset - period, period / parts
+            pace = used / max(now - start, period / 20)  # the floor damps the noise right after a reset
+            end = used + pace * (reset - now)
+            seen = q(f"SELECT ts,used_percent FROM {t} WHERE reset=? ORDER BY ts", reset)
+            cols, colors = [], []
+            for i in range(1, parts + 1):
+                at = start + i * step
+                ahead = at - step > now
+                cols.append((time.strftime(f, time.localtime(at)) if ahead or at <= now else "now",
+                             min(100, used + pace * (at - now)) if ahead else max((p for ts, p in seen if ts <= at), default=None)))
+                colors.append(FORECAST if ahead else UNCACHED if n == "5h" else PALETTE[0])
+            c.update(histogram(cols, color=colors, w=max(3, (c.size.width - 4) // parts), f=percent, mx=100)
+                     + Text.assemble(("\n█", colors[0]), " used by then  ", ("█", FORECAST), " forecast at the window's average pace"))
+            ends.append(f"{n} {end:.0f}%")
+            if end >= 100:
+                full.append(f"⚠ {n} full ~{time.strftime('%a %H:%M', time.localtime(now + (100 - used) / pace))}")
+            c.border_title = f"{n} limit: {used:g}% used · {full[-1] if end >= 100 else f'forecast {end:.0f}% at reset'}"
+        self.query_one("#k7").update(Text.assemble((" · ".join(ends) or "—", "bold"), "\n", ("FORECAST AT RESET  ", "dim"),
+                                                   (" ".join(full), "bold #fbb315") if full else ("current pace", "dim")))
+
+    def costs(self):
+        """API-equivalent dollars, cache efficiency and turn durations for the selected period."""
+        kinds, spend, projects, sessions = [0] * 4, [], {}, {}
+        for sid, project, ts, *u in q(f"SELECT t.sid,t.project,r.ts,{USAGE} FROM req r JOIN turns t ON t.id=r.turn_id ORDER BY r.ts"):
+            parts = cost(*u)
+            kinds = [a + b for a, b in zip(kinds, parts)]
+            spend.append((u[2] + u[4] + u[5], sum(parts)))
+            agent = bool(u[1])
+            projects.setdefault(project, [0, 0])[agent] += sum(parts)
+            sessions.setdefault(sid, (project, ts, [0, 0]))[2][agent] += sum(parts)
+        total, sub = sum(kinds), sum(s for _, s in projects.values())
+        hit = q(f"SELECT 100.0*sum(cache_read_input_tokens)/sum({UNC}+cache_read_input_tokens) FROM req")[0][0]
+        prompts, failed = q("SELECT count(*),coalesce(sum(outcome='StopFailure'),0) FROM turns "
+                            "WHERE agent='' AND outcome!='blocked' AND start>=?", since)[0]
+        for i, (v, lbl, note) in enumerate(((usd(total), "API-EQUIVALENT COST", f"{usd(total / prompts)}/prompt" if prompts else ""),
+                                            (percent(hit), "CACHE HIT RATE", "of input"),
+                                            (percent(100 * sub / total if total else None), "SUBAGENTS", "of cost")), 4):
+            self.query_one(f"#k{i}").update(Text.assemble((f"{v}\n", "bold"), (f"{lbl}  {note}", "dim")))
+
+        secs = sorted(r[0] for r in q("SELECT finish-start FROM turns WHERE agent='' AND outcome='Stop' AND start>=?", since))
+        c = self.query_one("#c19")
+        if secs:
+            names = ("<30s", "<1m", "<2m", "<5m", "<10m", "<30m", "<1h", "1h+")
+            c.update(histogram(list(zip(names, binned([(s, 1) for s in secs], (30, 60, 120, 300, 600, 1800, 3600)))),
+                               color=PALETTE[0], w=max(3, (c.size.width - 4) // 8)))
+            c.border_title = (f"Turn duration · median {fmt_dur(secs[len(secs) // 2])} · p90 {fmt_dur(secs[len(secs) * 9 // 10])}"
+                              f" · {failed / prompts:.1%} API errors")
+        else:
+            c.border_title = "Turn duration"
+            c.update("no completed turns in this period")
+
+        if not total:
+            for i in (14, 15, 16, 17):
+                self.query_one(f"#c{i}").update("no data in this period")
+            return
+        width = max(10, self.query_one("#c14").size.width - 38)
+        hues = {"Cache read": CACHED, "Cache write": "#ffd166", "Output": OUT, "Uncached input": UNCACHED}
+        self.query_one("#c14").update(bars([(k, [(v, hues[k])]) for k, v in sorted(zip(COST_KINDS, kinds), key=lambda kv: -kv[1])],
+                                           width, lambda v: f"{v / total:.1%}"))
+
+        c = self.query_one("#c15")
+        edges = (50_000, 100_000, 150_000, 200_000, 300_000, 500_000)
+        spend = binned(spend, edges)
+        c.update(histogram(list(zip([f"<{e // 1000}K" for e in edges] + ["500K+"], spend)), color=PALETTE[0],
+                           w=max(3, (c.size.width - 4) // 7), f=usd))
+        c.border_title = f"Cost by context size · {sum(spend[4:]) / total:.0%} from requests above 200K"
+
+        key = Text.assemble(("\n█", MAIN), " main agent  ", ("█", SUB), " subagents")
+        rows = sorted(projects.items(), key=lambda kv: -sum(kv[1]))[:10]
+        self.query_one("#c16").update(bars([(short(p), [(m, MAIN), (s, SUB)]) for p, (m, s) in rows], width, usd) + key)
+        rows = sorted(sessions.values(), key=lambda v: -sum(v[2]))[:10]
+        self.query_one("#c17").update(bars([(f"{short(p).split('/')[-1][:12]:<12} {time.strftime('%m-%d %H:%M', time.localtime(ts))}",
+                                             [(m, MAIN), (s, SUB)]) for p, ts, (m, s) in rows], width, usd) + key)
 
 
 if __name__ == "__main__":

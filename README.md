@@ -149,6 +149,13 @@ The dashboard provides an overview of token consumption, including:
 - Usage trends over time
 - Request size distribution
 - Model and effort breakdowns
+- Current 5h and 7d limit windows, with a forecast at reset
+- API-equivalent cost by token type, context size, project and session
+- Main agent and subagent share of cost
+- Cache hit rate, and uncached input over time
+- Turn durations and API error rate
+
+Costs are estimates at Anthropic's API list prices, not what a subscription charges. The price table is `PRICES` in `dashboard.py`. Cache lifetimes are not recorded, so main-agent cache writes are priced at the 1-hour rate and subagent writes at the 5-minute rate.
 
 #### Keyboard Shortcuts
 
